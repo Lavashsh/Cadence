@@ -3,6 +3,9 @@ using Cadence.Application.Contracts;
 using Cadence.Domain.Entities;
 using Cadence.Infrastructure.Persistence;
 using Cadence.Api.Hubs;
+using Cadence.Api.Messaging;
+using Cadence.Contracts.Events;
+using Cadence.Api.Metrics;
 using Cadence.Infrastructure.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.SignalR;
@@ -13,7 +16,7 @@ namespace Cadence.Api.Controllers;
 
 [ApiController, Authorize]
 [Route("api/boards/{boardId:guid}")]
-public sealed class TasksController(CadenceDbContext db, BoardAccessService access, IHubContext<BoardHub> hub) : ControllerBase
+public sealed class TasksController(CadenceDbContext db, BoardAccessService access, IHubContext<BoardHub> hub, OutboxMessageWriter outbox) : ControllerBase
 {
     private Guid UserId => Guid.Parse(User.FindFirstValue(ClaimTypes.NameIdentifier)!);
 
@@ -47,7 +50,9 @@ public sealed class TasksController(CadenceDbContext db, BoardAccessService acce
             DueDate = request.DueDate, Position = request.Position ?? max + 1
         };
         db.Tasks.Add(task);
+        outbox.Enqueue(new TaskChangedEvent(Guid.NewGuid(), task.Id, boardId, task.Title, task.AssigneeId, UserId, outbox.CorrelationId, "Created", DateTimeOffset.UtcNow));
         await db.SaveChangesAsync(ct);
+        ApiMetrics.TasksCreated.Inc();
         await hub.Clients.Group(boardId.ToString()).SendAsync("TaskCreated", task.Id, ct);
         return Created($"/api/boards/{boardId}/tasks/{task.Id}", new
         {
@@ -70,7 +75,9 @@ public sealed class TasksController(CadenceDbContext db, BoardAccessService acce
         task.AssigneeId = request.AssigneeId;
         task.DueDate = request.DueDate;
         task.UpdatedAt = DateTimeOffset.UtcNow;
+        outbox.Enqueue(new TaskChangedEvent(Guid.NewGuid(), task.Id, boardId, task.Title, task.AssigneeId, UserId, outbox.CorrelationId, "Updated", task.UpdatedAt));
         await db.SaveChangesAsync(ct);
+        ApiMetrics.TasksUpdated.Inc();
         await hub.Clients.Group(boardId.ToString()).SendAsync("TaskUpdated", taskId, ct);
         return NoContent();
     }
@@ -104,7 +111,9 @@ public sealed class TasksController(CadenceDbContext db, BoardAccessService acce
             targetTasks[index].Position = index;
         }
         task.UpdatedAt = DateTimeOffset.UtcNow;
+        outbox.Enqueue(new TaskChangedEvent(Guid.NewGuid(), task.Id, boardId, task.Title, task.AssigneeId, UserId, outbox.CorrelationId, "Moved", task.UpdatedAt));
         await db.SaveChangesAsync(ct);
+        ApiMetrics.TasksMoved.Inc();
         await hub.Clients.Group(boardId.ToString()).SendAsync("TaskMoved", taskId, ct);
         return NoContent();
     }
@@ -115,8 +124,10 @@ public sealed class TasksController(CadenceDbContext db, BoardAccessService acce
         if (!await access.CanEditAsync(boardId, UserId, ct)) return Forbid();
         var task = await db.Tasks.FirstOrDefaultAsync(x => x.Id == taskId && x.BoardId == boardId, ct);
         if (task is null) return NotFound();
+        outbox.Enqueue(new TaskChangedEvent(Guid.NewGuid(), task.Id, boardId, task.Title, task.AssigneeId, UserId, outbox.CorrelationId, "Deleted", DateTimeOffset.UtcNow));
         db.Tasks.Remove(task);
         await db.SaveChangesAsync(ct);
+        ApiMetrics.TasksDeleted.Inc();
         await hub.Clients.Group(boardId.ToString()).SendAsync("TaskDeleted", taskId, ct);
         return NoContent();
     }

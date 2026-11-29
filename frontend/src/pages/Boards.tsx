@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, type Board, type User } from "../api";
+import NotificationBell from "../components/NotificationBell";
 
 const roleName = (role?: number) => ["Владелец", "Редактор", "Наблюдатель"][role ?? -1] ?? "Участник";
 
@@ -51,7 +52,7 @@ export default function Boards() {
   return <div className="app-shell">
     <header className="topbar">
       <a className="brand" href="/boards"><span className="brand-mark">C</span> Cadence</a>
-      <div className="topbar-right"><span className="user-chip">{user?.email ?? "Моё пространство"}</span><button className="button quiet" onClick={logout}>Выйти</button></div>
+      <div className="topbar-right"><NotificationBell /><span className="user-chip">{user?.email ?? "Моё пространство"}</span><button className="button quiet" onClick={logout}>Выйти</button></div>
     </header>
     <main className="page-content">
       <div className="page-heading">

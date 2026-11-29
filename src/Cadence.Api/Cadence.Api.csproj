@@ -5,6 +5,9 @@
     <ProjectReference Include="../Cadence.Domain/Cadence.Domain.csproj" />
     <ProjectReference Include="../Cadence.Application/Cadence.Application.csproj" />
     <ProjectReference Include="../Cadence.Infrastructure/Cadence.Infrastructure.csproj" />
+    <ProjectReference Include="../Cadence.Contracts/Cadence.Contracts.csproj" />
+    <PackageReference Include="MassTransit.RabbitMQ" />
+    <PackageReference Include="prometheus-net.AspNetCore" />
     <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.Design"><PrivateAssets>all</PrivateAssets></PackageReference>
     <PackageReference Include="Swashbuckle.AspNetCore" />

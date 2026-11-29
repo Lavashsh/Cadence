@@ -1,4 +1,5 @@
 const BASE = (import.meta.env.VITE_API_URL ?? "").replace(/\/$/, "");
+export const NOTIFICATIONS_BASE = (import.meta.env.VITE_NOTIFICATIONS_URL ?? "/notifications").replace(/\/$/, "");
 
 export type BoardRole = 0 | 1 | 2;
 export type Member = { userId: string; email: string; role: BoardRole };
@@ -12,6 +13,9 @@ export type Board = {
   role?: BoardRole; columns: Column[]; members: Member[];
 };
 export type User = { id: string; email: string };
+export type NotificationItem = {
+  id: string; title: string; message: string; targetUrl: string; createdAt: string; readAt: string | null;
+};
 
 export function getToken() { return localStorage.getItem("token"); }
 export function setToken(token: string | null) {
@@ -19,14 +23,14 @@ export function setToken(token: string | null) {
   else localStorage.removeItem("token");
 }
 
-async function request<T = unknown>(path: string, init: RequestInit = {}): Promise<T> {
+async function request<T = unknown>(path: string, init: RequestInit = {}, base = BASE): Promise<T> {
   const headers = new Headers(init.headers);
   if (init.body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
   const token = getToken();
   if (token) headers.set("Authorization", `Bearer ${token}`);
   let response: Response;
   try {
-    response = await fetch(`${BASE}${path}`, { ...init, headers });
+    response = await fetch(`${base}${path}`, { ...init, headers });
   } catch {
     throw new Error("Не удалось связаться с сервером. Проверьте, что API запущен.");
   }
@@ -72,5 +76,8 @@ export const api = {
   deleteTask: (boardId: string, taskId: string) => request<void>(`/api/boards/${boardId}/tasks/${taskId}`, { method: "DELETE" }),
   inviteMember: (boardId: string, email: string, role: "Editor" | "Viewer") => request<void>(`/api/boards/${boardId}/members/invite`, json("POST", { email, role })),
   removeMember: (boardId: string, userId: string) => request<void>(`/api/boards/${boardId}/members/${userId}`, { method: "DELETE" }),
+  notifications: () => request<{ unreadCount: number; items: NotificationItem[] }>("/api/notifications", {}, NOTIFICATIONS_BASE),
+  markNotificationRead: (id: string) => request<void>(`/api/notifications/${id}/read`, { method: "POST" }, NOTIFICATIONS_BASE),
+  markAllNotificationsRead: () => request<void>("/api/notifications/read-all", { method: "POST" }, NOTIFICATIONS_BASE),
   logout: () => setToken(null),
 };

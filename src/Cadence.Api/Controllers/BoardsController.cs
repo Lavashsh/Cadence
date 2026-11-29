@@ -1,6 +1,8 @@
 using System.Security.Claims;
 using Cadence.Application.Contracts;
 using Cadence.Api.Hubs;
+using Cadence.Api.Messaging;
+using Cadence.Contracts.Events;
 using Cadence.Domain.Entities;
 using Cadence.Infrastructure.Persistence;
 using Cadence.Infrastructure.Services;
@@ -14,7 +16,7 @@ namespace Cadence.Api.Controllers;
 
 [ApiController, Authorize]
 [Route("api/boards")]
-public sealed class BoardsController(CadenceDbContext db, BoardAccessService access, UserManager<AppUser> users, IHubContext<BoardHub> hub) : ControllerBase
+public sealed class BoardsController(CadenceDbContext db, BoardAccessService access, UserManager<AppUser> users, IHubContext<BoardHub> hub, OutboxMessageWriter outbox) : ControllerBase
 {
     private Guid UserId => Guid.Parse(User.FindFirstValue(ClaimTypes.NameIdentifier)!);
 
@@ -137,6 +139,8 @@ public sealed class BoardsController(CadenceDbContext db, BoardAccessService acc
         var member = await db.BoardMembers.FindAsync([boardId, invited.Id], ct);
         if (member is null) db.BoardMembers.Add(new BoardMember { BoardId = boardId, UserId = invited.Id, Role = role });
         else member.Role = role;
+        var boardName = await db.Boards.Where(x => x.Id == boardId).Select(x => x.Name).SingleAsync(ct);
+        outbox.Enqueue(new BoardMemberInvitedEvent(Guid.NewGuid(), boardId, boardName, invited.Id, UserId, outbox.CorrelationId, DateTimeOffset.UtcNow));
         await db.SaveChangesAsync(ct);
         await hub.Clients.Group(boardId.ToString()).SendAsync("MemberUpdated", invited.Id, ct);
         return NoContent();

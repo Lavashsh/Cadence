@@ -11,6 +11,7 @@ public sealed class CadenceDbContext(DbContextOptions<CadenceDbContext> options)
     public DbSet<BoardMember> BoardMembers => Set<BoardMember>();
     public DbSet<BoardColumn> Columns => Set<BoardColumn>();
     public DbSet<TaskItem> Tasks => Set<TaskItem>();
+    public DbSet<OutboxMessage> OutboxMessages => Set<OutboxMessage>();
 
     protected override void OnModelCreating(ModelBuilder builder)
     {
@@ -49,6 +50,16 @@ public sealed class CadenceDbContext(DbContextOptions<CadenceDbContext> options)
             e.HasOne(x => x.Column).WithMany(x => x.Tasks).HasForeignKey(x => x.ColumnId);
             e.HasOne(x => x.Assignee).WithMany().HasForeignKey(x => x.AssigneeId)
                 .OnDelete(DeleteBehavior.SetNull);
+        });
+
+        builder.Entity<OutboxMessage>(e =>
+        {
+            e.ToTable("OutboxMessages");
+            e.HasKey(x => x.Id);
+            e.Property(x => x.EventType).HasMaxLength(120).IsRequired();
+            e.Property(x => x.Payload).HasColumnType("jsonb").IsRequired();
+            e.Property(x => x.LastError).HasMaxLength(2000);
+            e.HasIndex(x => new { x.PublishedAt, x.CreatedAt });
         });
     }
 }

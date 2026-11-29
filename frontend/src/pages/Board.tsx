@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { api, getToken, type Board as BoardData, type Member, type Task, type User } from "../api";
+import NotificationBell from "../components/NotificationBell";
 
 const API = (import.meta.env.VITE_API_URL ?? "").replace(/\/$/, "");
 const roleName = (role: number) => ["Владелец", "Редактор", "Наблюдатель"][role] ?? "Участник";
@@ -176,7 +177,7 @@ export default function Board() {
   return <div className="app-shell">
     <header className="topbar">
       <a className="brand" href="/boards"><span className="brand-mark">C</span> Cadence</a>
-      <div className="topbar-right"><span className={`connection-pill ${connectionState}`}><span className="status-dot" />{connectionState === "connected" ? "В сети" : connectionState === "reconnecting" ? "Переподключение" : connectionState === "unavailable" ? "Нет realtime" : "Подключение"}</span><span className="user-chip">{user?.email}</span><button className="button quiet" onClick={logout}>Выйти</button></div>
+      <div className="topbar-right"><span className={`connection-pill ${connectionState}`}><span className="status-dot" />{connectionState === "connected" ? "В сети" : connectionState === "reconnecting" ? "Переподключение" : connectionState === "unavailable" ? "Нет realtime" : "Подключение"}</span><NotificationBell /><span className="user-chip">{user?.email}</span><button className="button quiet" onClick={logout}>Выйти</button></div>
     </header>
     <main className="board-page">
       <a className="back-link" href="/boards">← Все доски</a>

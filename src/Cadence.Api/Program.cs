@@ -1,6 +1,7 @@
 using System.Text;
 using Cadence.Api;
 using Cadence.Api.Hubs;
+using Cadence.Api.Messaging;
 using Cadence.Domain.Entities;
 using Cadence.Infrastructure.Persistence;
 using Cadence.Infrastructure.Services;
@@ -9,8 +10,13 @@ using Microsoft.AspNetCore.Identity;
 using Microsoft.OpenApi.Models;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
+using MassTransit;
+using Prometheus;
 
 var builder = WebApplication.CreateBuilder(args);
+builder.Logging.ClearProviders();
+builder.Logging.Configure(options => options.ActivityTrackingOptions = ActivityTrackingOptions.TraceId | ActivityTrackingOptions.SpanId | ActivityTrackingOptions.ParentId);
+builder.Logging.AddJsonConsole(options => options.IncludeScopes = true);
 
 builder.Services.AddControllers();
 builder.Services.AddSignalR();
@@ -109,10 +115,32 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
     });
 builder.Services.AddAuthorization();
 builder.Services.AddScoped<BoardAccessService>();
+builder.Services.AddScoped<OutboxMessageWriter>();
+builder.Services.AddMassTransit(x => x.UsingRabbitMq((_, cfg) =>
+{
+    var rabbit = new Uri(builder.Configuration["RabbitMq:Host"] ?? "amqp://rabbitmq:5672");
+    cfg.Host(rabbit, host =>
+    {
+        host.Username(builder.Configuration["RabbitMq:Username"] ?? "cadence");
+        host.Password(builder.Configuration["RabbitMq:Password"] ?? "cadence-local-password");
+    });
+}));
+builder.Services.AddHostedService<OutboxPublisherService>();
 
 builder.Services.AddHealthChecks().AddDbContextCheck<CadenceDbContext>();
 
 var app = builder.Build();
+
+app.UseHttpMetrics();
+app.Use(async (context, next) =>
+{
+    var supplied = context.Request.Headers["X-Correlation-ID"].FirstOrDefault();
+    var correlationId = Guid.TryParse(supplied, out var parsed) ? parsed : Guid.NewGuid();
+    context.Items["CorrelationId"] = correlationId;
+    context.Response.Headers["X-Correlation-ID"] = correlationId.ToString("D");
+    using (app.Logger.BeginScope(new Dictionary<string, object?> { ["CorrelationId"] = correlationId }))
+        await next();
+});
 
 app.UseExceptionHandler(errorApp =>
 {
@@ -143,6 +171,7 @@ app.MapControllers();
 app.MapHub<BoardHub>("/hubs/board");
 app.MapHealthChecks("/health");
 app.MapHealthChecks("/ready");
+app.MapMetrics();
 
 using (var scope = app.Services.CreateScope())
 {

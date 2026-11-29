@@ -1,82 +1,147 @@
 # Cadence
 
-## Локальный запуск сайта
+Cadence — доски задач для команды. Проект разделён на три приложения: REST API, фоновый Worker и отдельный Notifications-сервис с SignalR. RabbitMQ передаёт события между приложениями, PostgreSQL хранит доски, задания обработки и личные уведомления.
 
-Требуется установленный Docker Desktop с Docker Compose.
+## Локальный запуск
 
-1. Один раз скопируйте пример настроек:
+Требуется Docker Desktop с Docker Compose.
+
+1. Скопируйте пример переменных окружения:
 
 ```powershell
 if (!(Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
-2. Запустите сервисы из корня репозитория:
+2. Запустите стек из корня репозитория:
 
 ```bash
 docker compose up --build
 ```
 
-При первом запуске Docker соберёт frontend и API, дождётся PostgreSQL и применит миграции.
+Адреса:
 
 - Сайт: http://localhost:5173
-- API: http://localhost:5000
-- Swagger: http://localhost:5000/swagger
+- REST API и Swagger: http://localhost:5000 и http://localhost:5000/swagger
+- Prometheus: http://localhost:9090
+- RabbitMQ Management: http://localhost:15672
+- Notifications API напрямую: http://localhost:5001
 
-Для остановки нажмите `Ctrl+C`, затем выполните `docker compose down`. Данные PostgreSQL сохраняются в volume. Чтобы удалить локальную базу вместе с данными, используйте `docker compose down -v`.
+На странице **Мои доски** и на доске есть кнопка уведомлений. Чтобы увидеть уведомление о назначении задачи, зарегистрируйте два аккаунта, добавьте второй аккаунт в доску и назначьте ему задачу. Уведомление сохранится в базе и появится без перезагрузки страницы. Приглашённый пользователь также получит уведомление о доске.
+
+Для остановки нажмите `Ctrl+C` или выполните `docker compose down`. Данные PostgreSQL и RabbitMQ хранятся в volumes. Удаление данных: `docker compose down -v`.
+
+## Архитектура и события
+
+```text
+Frontend ──REST/JWT──> Cadence.Api ──transactional outbox──> RabbitMQ
+   │                                                        ├── cadence.worker.task-changed ──> Cadence.Worker ──> worker_jobs
+   └──REST + SignalR──> Cadence.Notifications <─────────────└── cadence.notifications.* ─────> notifications
+                                                                  │
+                                                                  └── PostgreSQL + SignalR group user:{userId}
+```
+
+- **Cadence.Api** — JWT-аутентификация, CRUD досок и задач, существующий SignalR для совместной работы на доске. Изменения задач и приглашения записываются в `OutboxMessages` вместе с изменением данных. Фоновый отправитель публикует их в RabbitMQ после фиксации транзакции.
+- **Cadence.Worker** — подписан на `TaskChangedEvent`. Записывает результат обработки в `worker_jobs`, использует уникальный `EventId`, lease на 30 секунд и ограниченные повторы.
+- **Cadence.Notifications** — обрабатывает события назначения задачи и приглашения, сохраняет личные уведомления, обслуживает REST-операции чтения и отправляет `NotificationReceived` в персональную SignalR-группу. JWT проверяется теми же issuer, audience и ключом, что и в API.
+
+RabbitMQ exchanges создаются MassTransit для типов `TaskChangedEvent` и `BoardMemberInvitedEvent`. Очереди потребителей:
+
+| Очередь | Потребитель |
+| --- | --- |
+| `cadence.worker.task-changed` | обработка событий задач |
+| `cadence.notifications.task-changed` | уведомления о назначении и изменении задач |
+| `cadence.notifications.member-invited` | уведомления о приглашении в доску |
+
+Потребители повторяют обработку с интервалами 5, 15 и 30 секунд. После исчерпания повторов MassTransit помещает сообщение в очередь ошибки соответствующего endpoint (`*_error`); пропущенные сообщения попадают в `*_skipped`. Повторная доставка безопасна по `EventId`. Outbox хранит непубликованные события и повторяет доставку, если RabbitMQ временно недоступен.
+
+MassTransit закреплён на версии `8.5.11`: версия 9 и выше требует лицензию, поэтому для учебного репозитория выбрана открытая ветка v8 ([лицензирование MassTransit](https://masstransit.massient.com/configuration/license)).
+
+## Данные и индексы
+
+- `Tasks`: индекс `(BoardId, ColumnId, Position)` для отображения задач доски; `DueDate` для сроков; `AssigneeId` создаётся EF по внешнему ключу.
+- `OutboxMessages`: `(PublishedAt, CreatedAt)` для выборки ожидающих публикации.
+- `worker_jobs`: уникальный `EventId` для idempotency и `(Status, LeaseExpiresAt)` для контроля lease.
+- `notifications`: уникальный `EventId` от повторной записи и `(UserId, CreatedAt)` для списка уведомлений конкретного пользователя.
+
+Worker и Notifications используют отдельные `DbContext` и таблицы в той же PostgreSQL базе. Так проще запускать учебную систему локально; в production-системе сервисы следует изолировать по базам данных. Notifications и Worker создают свои таблицы идемпотентным `CREATE TABLE IF NOT EXISTS` при старте. Таблица API outbox добавлена миграцией EF Core.
+
+## Конфигурация и логи
+
+Все подключения и ключи передаются через переменные окружения Compose/Kubernetes. `.env` и `production.env` игнорируются Git. Для публичного запуска задайте уникальные значения `POSTGRES_PASSWORD`, `RABBITMQ_PASSWORD` и `JWT_KEY` (не менее 32 байт). В Kubernetes создайте Secret командой из раздела ниже.
+
+Все три приложения пишут структурированные JSON-логи в stdout. HTTP-запрос получает `X-Correlation-ID` (его можно задать самостоятельно), а ASP.NET Core trace id и span id добавляются в scope логов. Идентификатор корреляции сохраняется в событии outbox и используется в логах Worker/Notifications. Каждый сервис отдаёт HTTP duration/request metrics и прикладные метрики на `/metrics`; локальный Prometheus настроен в `monitoring/prometheus.yml`. Для локальной проверки очередей используется RabbitMQ Management.
 
 ## Публичный запуск на VPS
 
-Production-конфигурация запускает frontend, API и PostgreSQL в одной Docker-сети; снаружи доступны только HTTP/HTTPS через Caddy. Caddy автоматически запрашивает TLS-сертификат для домена. API и SignalR доступны с того же домена, поэтому браузер посетителя не пытается обращаться к его собственному `localhost`. База данных не публикует порт наружу.
+Production-конфигурация запускает API, Worker, Notifications, RabbitMQ, PostgreSQL, Prometheus, frontend и Caddy. Снаружи открыты только HTTP/HTTPS через Caddy; RabbitMQ, Prometheus и PostgreSQL не публикуются наружу.
 
-1. Подготовьте Linux VPS с публичным IPv4-адресом. Направьте DNS-запись `A` вашего домена на этот адрес и разрешите во внешнем firewall входящие TCP-порты `80` и `443` (UDP `443` необязателен).
-2. Перенесите на сервер файлы проекта из локальной ветки. Для этого можно использовать `scp` или архив; отправлять ветку в GitHub не обязательно.
-3. В каталоге проекта на сервере создайте настройки и отредактируйте их:
+1. Направьте DNS `A` домена на VPS и разрешите TCP 80 и 443.
+2. Скопируйте проект на сервер и подготовьте секреты:
 
 ```bash
 cp production.env.example production.env
 ```
 
-Укажите свой домен в `DOMAIN`, задайте уникальный длинный пароль PostgreSQL и случайный `JWT_KEY` не короче 32 байт. Не публикуйте файл `production.env` и не добавляйте его в Git.
-
-На VPS можно получить два независимых секрета командами `openssl rand -hex 32`; один задайте как `POSTGRES_PASSWORD`, другой — как `JWT_KEY`.
-
-4. Запустите production-сервисы из корня проекта:
+Задайте домен и длинные уникальные пароли в `production.env`, затем запустите:
 
 ```bash
 docker compose --env-file production.env -f docker-compose.prod.yml up --build -d
 ```
 
-После выдачи TLS-сертификата сайт будет доступен по `https://<ваш-домен>`. Посмотреть состояние и логи можно так:
+Логи и статус:
 
 ```bash
 docker compose --env-file production.env -f docker-compose.prod.yml ps
-docker compose --env-file production.env -f docker-compose.prod.yml logs -f
+docker compose --env-file production.env -f docker-compose.prod.yml logs -f api worker notifications rabbitmq
 ```
 
-Не запускайте локальный `docker-compose.yml` поверх production-конфигурации. Для реального сервера используйте только `docker-compose.prod.yml`; не открывайте порт PostgreSQL `5432` в firewall. Перед обновлениями сохраняйте резервную копию базы. Эта конфигурация использует один экземпляр API, поэтому SignalR-события между пользователями работают без дополнительной инфраструктуры. Если позже потребуется несколько экземпляров API, понадобится общий SignalR backplane, например Redis.
+## Minikube
 
-## Ручная проверка сценариев
+Манифесты находятся в `k8s/`. Сначала создайте Kubernetes Secret с локальными значениями (не коммитьте YAML Secret):
 
-1. Откройте сайт, выберите **Register**, создайте аккаунт с паролем не короче 8 символов и содержащим цифру. После регистрации сайт должен открыть список досок.
-2. Создайте доску. Она должна открыться с колонками **To do**, **In progress** и **Done**. Обновите страницу и убедитесь, что доска по-прежнему открывается.
-3. В другом окне браузера зарегистрируйте второй аккаунт. В первом окне на странице доски введите email второго аккаунта и нажмите **Invite**.
-4. Во втором окне войдите под приглашённым аккаунтом и откройте эту доску из списка.
-5. В первом окне создайте задачу, измените её, перетащите в другую колонку и удалите. Во втором окне каждое изменение должно появляться без ручной перезагрузки. Статус SignalR должен быть `connected`.
-6. Обновите страницу обоих пользователей и убедитесь, что состояние совпадает с последним результатом на сервере.
+```powershell
+kubectl create secret generic cadence-secrets --from-literal=POSTGRES_USER=cadence --from-literal=POSTGRES_PASSWORD='replace-me' --from-literal=JWT_KEY='replace-with-at-least-32-bytes-of-random-data' --from-literal=RABBITMQ_USER=cadence --from-literal=RABBITMQ_PASSWORD='replace-me-too'
+```
 
-## Автоматическая проверка API-сценариев
+Соберите образы в среде Minikube и примените Kustomize:
 
-Для отдельного запуска тестов сначала подготовьте `.env`, поднимите PostgreSQL и затем запустите тесты:
+```bash
+minikube start
+minikube image build -t cadence-api:local -f src/Cadence.Api/Dockerfile .
+minikube image build -t cadence-worker:local -f src/Cadence.Worker/Dockerfile .
+minikube image build -t cadence-notifications:local -f src/Cadence.Notifications/Dockerfile .
+minikube image build -t cadence-frontend:local -f frontend/Dockerfile frontend
+kubectl apply -k k8s
+kubectl get pods
+minikube service cadence-frontend --url
+```
+
+Откройте Prometheus из Minikube отдельной командой:
+
+```bash
+kubectl port-forward svc/prometheus 9090:9090
+```
+
+## Метрики
+
+Доступны общие `http_request_duration_seconds`/счётчики запросов от prometheus-net и прикладные `cadence_tasks_*_total`, `cadence_worker_events_processed_total`, `cadence_worker_job_duration_seconds`, `cadence_tasks_pending_total` и `cadence_notifications_created_total`.
+
+Frontend проксирует `/api` в API и `/notifications/*` в Notifications-сервис, поэтому JWT и SignalR работают с одного origin. Для обновления локальных образов удалите соответствующий pod после пересборки или перезапустите deployment.
+
+## CI и тесты
+
+GitHub Actions выполняет restore, build, существующие API-сценарии, frontend lint/build и сборку Docker-образов всех трёх приложений. Публикация образов и автоматический deploy пока не настроены.
+
+Для локального запуска API-тестов поднимите PostgreSQL и задайте строку подключения:
 
 ```powershell
 docker compose up -d postgres
-```
-
-Затем задайте строку подключения и запустите тесты:
-
-```powershell
 $env:TEST_CONNECTION_STRING = "Host=localhost;Port=5432;Database=cadence;Username=cadence;Password=change-this-local-password"
 dotnet test Cadence.sln
 ```
 
-Тест использует ту же локальную базу и автоматически применяет миграции. Для CI тесты выполняются на отдельном PostgreSQL service.
+## Что уже покрывает требования и что осталось
+
+Реализованы три приложения, Docker Compose, Minikube-манифесты, RabbitMQ/MassTransit, outbox, retry/error queue, JWT, личные REST/SignalR-уведомления, таблицы заданий с idempotency и lease, JSON stdout-логи, health endpoints, Prometheus `/metrics` и базовый CI.
+
+До полного промышленного набора ещё нужны Serilog и ELK-конфигурация, OpenTelemetry exporter и пример трассы через очередь, измерение покрытия бизнес-логики, интеграционные тесты RabbitMQ/Notifications, периодические задания Worker, CI push/deploy и изоляция баз данных сервисов. Сейчас используются встроенный JSON logger .NET и Prometheus endpoint; трассировка до Jaeger и ELK-приёмник пока не подключены.
