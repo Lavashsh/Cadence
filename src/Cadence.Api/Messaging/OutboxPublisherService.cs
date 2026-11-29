@@ -8,7 +8,6 @@ namespace Cadence.Api.Messaging;
 
 public sealed class OutboxPublisherService(
     IServiceScopeFactory scopeFactory,
-    IPublishEndpoint publishEndpoint,
     ILogger<OutboxPublisherService> logger) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -18,7 +17,7 @@ public sealed class OutboxPublisherService(
             var hadMessage = false;
             try
             {
-                using var scope = scopeFactory.CreateScope();
+                await using var scope = scopeFactory.CreateAsyncScope();
                 var db = scope.ServiceProvider.GetRequiredService<CadenceDbContext>();
                 var pending = await db.OutboxMessages
                     .Where(x => x.PublishedAt == null)
@@ -27,9 +26,10 @@ public sealed class OutboxPublisherService(
                 if (pending is not null)
                 {
                     hadMessage = true;
+                    var publishEndpoint = scope.ServiceProvider.GetRequiredService<IPublishEndpoint>();
                     try
                     {
-                        await PublishAsync(pending, stoppingToken);
+                        await PublishAsync(publishEndpoint, pending, stoppingToken);
                     }
                     catch (Exception exception) when (exception is not OperationCanceledException || !stoppingToken.IsCancellationRequested)
                     {
@@ -59,7 +59,7 @@ public sealed class OutboxPublisherService(
         }
     }
 
-    private Task PublishAsync(OutboxMessage message, CancellationToken ct) => message.EventType switch
+    private static Task PublishAsync(IPublishEndpoint publishEndpoint, OutboxMessage message, CancellationToken ct) => message.EventType switch
     {
         nameof(TaskChangedEvent) => publishEndpoint.Publish(
             JsonSerializer.Deserialize<TaskChangedEvent>(message.Payload)!, ct),
