@@ -67,4 +67,4 @@ jobs:
       - name: Build notifications image
         run: docker build -f src/Cadence.Notifications/Dockerfile -t cadence-notifications:${{ github.sha }} .
       - name: Build frontend image
-        run: docker build -f Dockerfile -t cadence-frontend:${{ github.sha }} frontend
+        run: docker build -f frontend/Dockerfile -t cadence-frontend:${{ github.sha }} frontend
