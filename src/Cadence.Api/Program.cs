@@ -1,4 +1,5 @@
 using System.Text;
+using System.Diagnostics;
 using Cadence.Api;
 using Cadence.Api.Hubs;
 using Cadence.Api.Messaging;
@@ -11,12 +12,42 @@ using Microsoft.OpenApi.Models;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
 using MassTransit;
+using MassTransit.Logging;
 using Prometheus;
+using OpenTelemetry.Exporter;
+using OpenTelemetry.Resources;
+using OpenTelemetry.Trace;
+using Npgsql;
+using Serilog;
+using LogContext = Serilog.Context.LogContext;
+using Serilog.Events;
+using Serilog.Formatting.Json;
+using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 
 var builder = WebApplication.CreateBuilder(args);
-builder.Logging.ClearProviders();
-builder.Logging.Configure(options => options.ActivityTrackingOptions = ActivityTrackingOptions.TraceId | ActivityTrackingOptions.SpanId | ActivityTrackingOptions.ParentId);
-builder.Logging.AddJsonConsole(options => options.IncludeScopes = true);
+builder.Host.UseSerilog((context, _, configuration) => configuration
+    .ReadFrom.Configuration(context.Configuration)
+    .MinimumLevel.Information()
+    .Enrich.FromLogContext()
+    .Enrich.WithProperty("ServiceName", "cadence-api")
+    .WriteTo.Console(new JsonFormatter(renderMessage: true)));
+
+var otlpEndpoint = builder.Configuration["OTEL_EXPORTER_OTLP_ENDPOINT"];
+builder.Services.AddOpenTelemetry()
+    .ConfigureResource(resource => resource.AddService("cadence-api"))
+    .WithTracing(tracing =>
+    {
+        tracing.AddAspNetCoreInstrumentation()
+            .AddHttpClientInstrumentation()
+            .AddNpgsql()
+            .AddSource(DiagnosticHeaders.DefaultListenerName);
+        if (Uri.TryCreate(otlpEndpoint, UriKind.Absolute, out var endpoint))
+            tracing.AddOtlpExporter(options =>
+            {
+                options.Endpoint = endpoint;
+                options.Protocol = OtlpExportProtocol.Grpc;
+            });
+    });
 
 builder.Services.AddControllers();
 builder.Services.AddSignalR();
@@ -127,7 +158,7 @@ builder.Services.AddMassTransit(x => x.UsingRabbitMq((_, cfg) =>
 }));
 builder.Services.AddHostedService<OutboxPublisherService>();
 
-builder.Services.AddHealthChecks().AddDbContextCheck<CadenceDbContext>();
+builder.Services.AddHealthChecks().AddDbContextCheck<CadenceDbContext>(tags: ["ready"]);
 
 var app = builder.Build();
 
@@ -138,9 +169,16 @@ app.Use(async (context, next) =>
     var correlationId = Guid.TryParse(supplied, out var parsed) ? parsed : Guid.NewGuid();
     context.Items["CorrelationId"] = correlationId;
     context.Response.Headers["X-Correlation-ID"] = correlationId.ToString("D");
-    using (app.Logger.BeginScope(new Dictionary<string, object?> { ["CorrelationId"] = correlationId }))
+    var activity = Activity.Current;
+    using (LogContext.PushProperty("CorrelationId", correlationId))
+    using (LogContext.PushProperty("TraceId", activity?.TraceId.ToString() ?? context.TraceIdentifier))
+    using (LogContext.PushProperty("SpanId", activity?.SpanId.ToString() ?? string.Empty))
         await next();
 });
+app.UseSerilogRequestLogging(options => options.GetLevel = (context, _, exception) =>
+    exception is not null || context.Response.StatusCode >= 500
+        ? LogEventLevel.Error
+        : context.Response.StatusCode >= 400 ? LogEventLevel.Warning : LogEventLevel.Information);
 
 app.UseExceptionHandler(errorApp =>
 {
@@ -169,8 +207,8 @@ app.UseAuthentication();
 app.UseAuthorization();
 app.MapControllers();
 app.MapHub<BoardHub>("/hubs/board");
-app.MapHealthChecks("/health");
-app.MapHealthChecks("/ready");
+app.MapHealthChecks("/health", new HealthCheckOptions { Predicate = _ => false });
+app.MapHealthChecks("/ready", new HealthCheckOptions { Predicate = check => check.Tags.Contains("ready") });
 app.MapMetrics();
 
 using (var scope = app.Services.CreateScope())

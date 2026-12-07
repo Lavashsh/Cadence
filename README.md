@@ -69,11 +69,19 @@ Worker и Notifications используют отдельные `DbContext` и �
 
 Все подключения и ключи передаются через переменные окружения Compose/Kubernetes. `.env` и `production.env` игнорируются Git. Для публичного запуска задайте уникальные значения `POSTGRES_PASSWORD`, `RABBITMQ_PASSWORD` и `JWT_KEY` (не менее 32 байт). В Kubernetes создайте Secret командой из раздела ниже.
 
-Все три приложения пишут структурированные JSON-логи в stdout. HTTP-запрос получает `X-Correlation-ID` (его можно задать самостоятельно), а ASP.NET Core trace id и span id добавляются в scope логов. Идентификатор корреляции сохраняется в событии outbox и используется в логах Worker/Notifications. Каждый сервис отдаёт HTTP duration/request metrics и прикладные метрики на `/metrics`; локальный Prometheus настроен в `monitoring/prometheus.yml`. Для локальной проверки очередей используется RabbitMQ Management.
+Все три приложения пишут структурированные Serilog JSON-логи в stdout с именем сервиса, correlation id, trace id и span id. API сохраняет correlation id в outbox-событиях. OpenTelemetry собирает ASP.NET Core, HttpClient, Npgsql и MassTransit spans и отправляет их по OTLP/gRPC в Jaeger, когда задан `OTEL_EXPORTER_OTLP_ENDPOINT`. У каждого сервиса есть `/health` для liveness и `/ready` для готовности с проверкой PostgreSQL. RabbitMQ Prometheus plugin открыт только внутри Compose-сети; его метрики и метрики приложений собирает Prometheus через `/metrics`.
+
+Для полного локального ELK используйте необязательный профиль (понадобится заметно больше памяти):
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.observability.yml --profile observability up -d elasticsearch logstash kibana filebeat
+```
+
+Filebeat читает JSON-логи Docker, передаёт их в Logstash, а тот сохраняет в Elasticsearch. Kibana доступна на `http://localhost:5601`, Elasticsearch — `http://localhost:9200`. ELK не включён в обычный Compose и конфигурацию VM из-за высокой нагрузки; JSON stdout и остальная наблюдаемость там включены.
 
 ## Публичный запуск на VPS
 
-Production-конфигурация запускает API, Worker, Notifications, RabbitMQ, PostgreSQL, Prometheus, frontend и Caddy. Снаружи открыты только HTTP/HTTPS через Caddy; RabbitMQ, Prometheus и PostgreSQL не публикуются наружу.
+Production-конфигурация `docker-compose.prod.yml` запускает API, Worker, Notifications, RabbitMQ, PostgreSQL, Prometheus, Jaeger, frontend и Caddy для домена с HTTPS. Снаружи открыты только HTTP/HTTPS через Caddy; RabbitMQ, Prometheus, Jaeger UI и PostgreSQL не публикуются наружу.
 
 1. Направьте DNS `A` домена на VPS и разрешите TCP 80 и 443.
 2. Скопируйте проект на сервер и подготовьте секреты:
@@ -130,18 +138,28 @@ Frontend проксирует `/api` в API и `/notifications/*` в Notificatio
 
 ## CI и тесты
 
-GitHub Actions выполняет restore, build, существующие API-сценарии, frontend lint/build и сборку Docker-образов всех трёх приложений. Публикация образов и автоматический deploy пока не настроены.
+GitHub Actions выполняет restore, build, проверку форматирования .NET, API/DB/RabbitMQ интеграционные тесты, frontend lint/build и сборку Docker-образов. На push в `main` четыре образа публикуются в GitHub Container Registry с тегом SHA и `latest`, затем workflow подключается по SSH к VM, загружает образы и перезапускает Compose-стек.
 
 Для локального запуска API-тестов поднимите PostgreSQL и задайте строку подключения:
 
 ```powershell
 docker compose up -d postgres
 $env:TEST_CONNECTION_STRING = "Host=localhost;Port=5432;Database=cadence;Username=cadence;Password=change-this-local-password"
+$env:RabbitMq__Host = "amqp://localhost:5672"
 dotnet test Cadence.sln
 ```
 
-## Что уже покрывает требования и что осталось
+Интеграционные сценарии используют реальные PostgreSQL и RabbitMQ: проверяют REST/JWT/CRUD, валидацию, доступы команды, конфликт удаления колонки и публикацию события из outbox в брокер. CI требует не менее 60% line coverage для API и сохраняет результаты тестов и Cobertura coverage артефактом.
 
-Реализованы три приложения, Docker Compose, Minikube-манифесты, RabbitMQ/MassTransit, outbox, retry/error queue, JWT, личные REST/SignalR-уведомления, таблицы заданий с idempotency и lease, JSON stdout-логи, health endpoints, Prometheus `/metrics` и базовый CI.
+Для CI/CD создайте в GitHub Actions secrets:
 
-До полного промышленного набора ещё нужны Serilog и ELK-конфигурация, OpenTelemetry exporter и пример трассы через очередь, измерение покрытия бизнес-логики, интеграционные тесты RabbitMQ/Notifications, периодические задания Worker, CI push/deploy и изоляция баз данных сервисов. Сейчас используются встроенный JSON logger .NET и Prometheus endpoint; трассировка до Jaeger и ELK-приёмник пока не подключены.
+| Secret | Значение |
+| --- | --- |
+| `DEPLOY_HOST` | IP или DNS VM |
+| `DEPLOY_USER` | SSH-пользователь, например `lavash` |
+| `DEPLOY_SSH_KEY` | приватный SSH-ключ для deploy |
+| `DEPLOY_KNOWN_HOSTS` | проверенная строка хоста из `known_hosts` |
+| `DEPLOY_PATH` | каталог клона проекта на VM |
+VM нужно один раз подготовить: установить Docker Engine и Compose plugin, создать каталог `DEPLOY_PATH`, положить туда `production.env` по образцу `production.env.example` и заполнить секреты. Workflow передаёт release bundle по SSH, поэтому клонировать приватный репозиторий на VM не требуется. `GITHUB_TOKEN` из workflow используется только для скачивания образов. Пока SSH secrets не добавлены, публикация образов проходит, а deploy job выдаёт предупреждение и пропускает обновление. `docker-compose.yc.yml` публикует сайт на порту 80; задайте `PUBLIC_ORIGIN=http://<VM-IP>` и откройте TCP 80. Prometheus и Jaeger UI доступны только с самой VM через loopback порты 9090 и 16686. ELK профиль на небольшой VM не включайте.
+
+Worker, Notifications и API используют одну PostgreSQL инсталляцию с собственными таблицами и контекстами. Схема и индексы описаны миграцией EF Core либо создаются при старте соответствующего приложения. Для масштабирования production-инсталляции базы сервисов можно физически разделить.

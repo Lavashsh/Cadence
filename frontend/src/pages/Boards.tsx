@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { api, type Board, type User } from "../api";
 import NotificationBell from "../components/NotificationBell";
 
@@ -13,14 +13,14 @@ export default function Boards() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
-  async function load() {
-    setError("");
+  const load = useCallback(async () => {
     try {
       const [items, me] = await Promise.all([api.boards(), api.me()]);
-      setBoards(items); setUser(me);
+      setBoards(items); setUser(me); setError("");
     } catch (reason) { setError(reason instanceof Error ? reason.message : "Не удалось загрузить доски."); }
-  }
-  useEffect(() => { void load(); }, []);
+  }, []);
+  // oxlint-disable-next-line react/set-state-in-effect -- load applies the completed API response.
+  useEffect(() => { void load(); }, [load]);
 
   async function create(event: React.FormEvent) {
     event.preventDefault(); setError(""); setBusy(true);

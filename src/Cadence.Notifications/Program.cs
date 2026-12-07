@@ -1,17 +1,49 @@
 using System.Text;
+using System.Diagnostics;
 using Cadence.Notifications.Consumers;
 using Cadence.Notifications.Hubs;
 using Cadence.Notifications.Persistence;
 using MassTransit;
+using MassTransit.Logging;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
 using Prometheus;
+using OpenTelemetry.Exporter;
+using OpenTelemetry.Resources;
+using OpenTelemetry.Trace;
+using Npgsql;
+using Serilog;
+using LogContext = Serilog.Context.LogContext;
+using Serilog.Events;
+using Serilog.Formatting.Json;
+using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 
 var builder = WebApplication.CreateBuilder(args);
-builder.Logging.ClearProviders();
-builder.Logging.Configure(options => options.ActivityTrackingOptions = ActivityTrackingOptions.TraceId | ActivityTrackingOptions.SpanId | ActivityTrackingOptions.ParentId);
-builder.Logging.AddJsonConsole(options => options.IncludeScopes = true);
+builder.Host.UseSerilog((context, _, configuration) => configuration
+    .ReadFrom.Configuration(context.Configuration)
+    .MinimumLevel.Information()
+    .Enrich.FromLogContext()
+    .Enrich.WithProperty("ServiceName", "cadence-notifications")
+    .WriteTo.Console(new JsonFormatter(renderMessage: true)));
+
+var otlpEndpoint = builder.Configuration["OTEL_EXPORTER_OTLP_ENDPOINT"];
+builder.Services.AddOpenTelemetry()
+    .ConfigureResource(resource => resource.AddService("cadence-notifications"))
+    .WithTracing(tracing =>
+    {
+        tracing.AddAspNetCoreInstrumentation()
+            .AddHttpClientInstrumentation()
+            .AddNpgsql()
+            .AddSource(DiagnosticHeaders.DefaultListenerName)
+            .AddSource(Cadence.Notifications.Diagnostics.NotificationActivities.SourceName);
+        if (Uri.TryCreate(otlpEndpoint, UriKind.Absolute, out var endpoint))
+            tracing.AddOtlpExporter(options =>
+            {
+                options.Endpoint = endpoint;
+                options.Protocol = OtlpExportProtocol.Grpc;
+            });
+    });
 builder.Services.AddControllers();
 builder.Services.AddSignalR();
 
@@ -47,7 +79,7 @@ builder.Services.AddAuthorization();
 var connectionString = builder.Configuration.GetConnectionString("Default")
     ?? throw new InvalidOperationException("ConnectionStrings:Default is required.");
 builder.Services.AddDbContext<NotificationDbContext>(options => options.UseNpgsql(connectionString));
-builder.Services.AddHealthChecks().AddDbContextCheck<NotificationDbContext>();
+builder.Services.AddHealthChecks().AddDbContextCheck<NotificationDbContext>(tags: ["ready"]);
 builder.Services.AddMassTransit(x =>
 {
     x.AddConsumer<TaskChangedNotificationConsumer>();
@@ -81,7 +113,10 @@ app.Use(async (context, next) =>
     var supplied = context.Request.Headers["X-Correlation-ID"].FirstOrDefault();
     var correlationId = Guid.TryParse(supplied, out var parsed) ? parsed : Guid.NewGuid();
     context.Response.Headers["X-Correlation-ID"] = correlationId.ToString("D");
-    using (app.Logger.BeginScope(new Dictionary<string, object?> { ["CorrelationId"] = correlationId }))
+    var activity = Activity.Current;
+    using (LogContext.PushProperty("CorrelationId", correlationId))
+    using (LogContext.PushProperty("TraceId", activity?.TraceId.ToString() ?? context.TraceIdentifier))
+    using (LogContext.PushProperty("SpanId", activity?.SpanId.ToString() ?? string.Empty))
         await next();
 });
 app.UseHttpMetrics();
@@ -89,8 +124,8 @@ app.UseAuthentication();
 app.UseAuthorization();
 app.MapControllers();
 app.MapHub<NotificationsHub>("/hubs/notifications");
-app.MapHealthChecks("/health");
-app.MapHealthChecks("/ready");
+app.MapHealthChecks("/health", new HealthCheckOptions { Predicate = _ => false });
+app.MapHealthChecks("/ready", new HealthCheckOptions { Predicate = check => check.Tags.Contains("ready") });
 app.MapMetrics();
 
 await using (var scope = app.Services.CreateAsyncScope())

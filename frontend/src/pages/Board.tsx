@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { api, getToken, type Board as BoardData, type Member, type Task, type User } from "../api";
 import NotificationBell from "../components/NotificationBell";
 
@@ -23,16 +23,17 @@ export default function Board() {
   const [inviteRole, setInviteRole] = useState<"Editor" | "Viewer">("Editor");
   const [busy, setBusy] = useState(false);
 
-  async function load() {
+  const load = useCallback(async () => {
     try {
       const [boardData, currentUser] = await Promise.all([api.board(boardId), api.me()]);
       setBoard(boardData); setUser(currentUser); setBoardName(boardData.name); setBoardDescription(boardData.description ?? "");
       setError("");
     } catch (reason) { setError(reason instanceof Error ? reason.message : "Не удалось загрузить доску."); }
     finally { setLoading(false); }
-  }
+  }, [boardId]);
 
-  useEffect(() => { void load(); }, [boardId]);
+  // oxlint-disable-next-line react/set-state-in-effect -- load applies the completed API response.
+  useEffect(() => { void load(); }, [load]);
 
   useEffect(() => {
     let disposed = false;
@@ -78,7 +79,7 @@ export default function Board() {
         void connection.stop();
       }
     };
-  }, [boardId]);
+  }, [boardId, load]);
 
   const myMember = useMemo(() => board?.members.find(member => member.userId.toLowerCase() === (user?.id ?? "").toLowerCase()), [board, user]);
   const canEdit = myMember?.role === 0 || myMember?.role === 1;

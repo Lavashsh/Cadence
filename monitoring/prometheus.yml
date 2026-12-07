@@ -14,3 +14,7 @@ scrape_configs:
     metrics_path: /metrics
     static_configs:
       - targets: [notifications:80]
+  - job_name: rabbitmq
+    metrics_path: /metrics
+    static_configs:
+      - targets: [rabbitmq:15692]

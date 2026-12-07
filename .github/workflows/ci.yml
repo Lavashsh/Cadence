@@ -2,12 +2,15 @@ name: cadence-ci
 
 on:
   push:
-    branches: [ main, develop, stage2-local ]
+    branches: [main, develop, stage2-local]
   pull_request:
-    branches: [ main, develop, stage2-local ]
+    branches: [main, develop, stage2-local]
+
+permissions:
+  contents: read
 
 jobs:
-  build:
+  quality:
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -46,8 +49,19 @@ jobs:
         run: dotnet restore Cadence.sln
       - name: Build
         run: dotnet build Cadence.sln --configuration Release --no-restore
-      - name: Test
-        run: dotnet test Cadence.sln --configuration Release --no-build
+      - name: .NET formatting check
+        run: dotnet format analyzers Cadence.sln --verify-no-changes --no-restore
+      - name: API and integration tests with coverage
+        run: dotnet test Cadence.sln --configuration Release --no-build --logger "trx;LogFileName=cadence-tests.trx" -p:CollectCoverage=true -p:CoverletOutputFormat=cobertura '-p:Include=[Cadence.Api]*' '-p:Exclude=[Cadence.Api]Cadence.Api.Hubs.*%2C[Cadence.Api]Cadence.Api.RequestExamplesSchemaFilter' -p:Threshold=60 -p:ThresholdType=line
+      - name: Upload test and coverage results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dotnet-test-results
+          path: |
+            **/TestResults/**
+            **/coverage.cobertura.xml
+          if-no-files-found: ignore
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -68,3 +82,140 @@ jobs:
         run: docker build -f src/Cadence.Notifications/Dockerfile -t cadence-notifications:${{ github.sha }} .
       - name: Build frontend image
         run: docker build -f frontend/Dockerfile -t cadence-frontend:${{ github.sha }} frontend
+
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: quality
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish API image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: src/Cadence.Api/Dockerfile
+          push: true
+          tags: |
+            ghcr.io/lavashsh/cadence-api:${{ github.sha }}
+            ghcr.io/lavashsh/cadence-api:latest
+      - name: Publish worker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: src/Cadence.Worker/Dockerfile
+          push: true
+          tags: |
+            ghcr.io/lavashsh/cadence-worker:${{ github.sha }}
+            ghcr.io/lavashsh/cadence-worker:latest
+      - name: Publish notifications image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: src/Cadence.Notifications/Dockerfile
+          push: true
+          tags: |
+            ghcr.io/lavashsh/cadence-notifications:${{ github.sha }}
+            ghcr.io/lavashsh/cadence-notifications:latest
+      - name: Publish frontend image
+        uses: docker/build-push-action@v6
+        with:
+          context: frontend
+          file: frontend/Dockerfile
+          push: true
+          tags: |
+            ghcr.io/lavashsh/cadence-frontend:${{ github.sha }}
+            ghcr.io/lavashsh/cadence-frontend:latest
+
+  deploy:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Validate deployment settings
+        id: settings
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+        run: |
+          missing=()
+          for name in DEPLOY_HOST DEPLOY_USER DEPLOY_SSH_KEY DEPLOY_KNOWN_HOSTS DEPLOY_PATH; do
+            [[ -n "${!name}" ]] || missing+=("$name")
+          done
+          if ((${#missing[@]})); then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Auto-deploy skipped; add GitHub Actions secrets: ${missing[*]}"
+            echo "Automatic deployment was skipped because these repository secrets are not set: ${missing[*]}." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Checkout release commit
+        if: steps.settings.outputs.configured == 'true'
+        uses: actions/checkout@v4
+      - name: Log in to GitHub Container Registry
+        if: steps.settings.outputs.configured == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Download and archive release images
+        if: steps.settings.outputs.configured == 'true'
+        run: |
+          images=(
+            ghcr.io/lavashsh/cadence-api:$GITHUB_SHA
+            ghcr.io/lavashsh/cadence-worker:$GITHUB_SHA
+            ghcr.io/lavashsh/cadence-notifications:$GITHUB_SHA
+            ghcr.io/lavashsh/cadence-frontend:$GITHUB_SHA
+            rabbitmq:4-management
+            prom/prometheus:v3.5.0
+            jaegertracing/jaeger:2.22.0
+          )
+          for image in "${images[@]}"; do docker pull "$image"; done
+          docker save "${images[@]}" | gzip -1 > deploy-images.tar.gz
+      - name: Upload source bundle and deploy
+        if: steps.settings.outputs.configured == 'true'
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/cadence_deploy
+          chmod 600 ~/.ssh/cadence_deploy
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+          ssh_args=(-i ~/.ssh/cadence_deploy -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes)
+          git archive --format=tar.gz --output=deploy-source.tar.gz "$GITHUB_SHA"
+          ssh "${ssh_args[@]}" "$DEPLOY_USER@$DEPLOY_HOST" "mkdir -p '$DEPLOY_PATH'"
+          scp "${ssh_args[@]}" deploy-source.tar.gz "$DEPLOY_USER@$DEPLOY_HOST:$DEPLOY_PATH/.deploy-source-$GITHUB_SHA.tar.gz"
+          ssh "${ssh_args[@]}" "$DEPLOY_USER@$DEPLOY_HOST" "sudo docker load" < deploy-images.tar.gz
+          ssh "${ssh_args[@]}" "$DEPLOY_USER@$DEPLOY_HOST" bash -s -- "$DEPLOY_PATH" "$GITHUB_SHA" <<'REMOTE'
+          set -euo pipefail
+          deploy_path=$1
+          image_tag=$2
+          cd "$deploy_path"
+          test -f production.env
+          tar -xzf ".deploy-source-$image_tag.tar.gz" -C "$deploy_path"
+          rm ".deploy-source-$image_tag.tar.gz"
+          export IMAGE_TAG="$image_tag"
+          sudo env IMAGE_TAG="$image_tag" docker compose --env-file production.env -f docker-compose.yc.yml up -d --no-build --remove-orphans
+          sudo docker compose --env-file production.env -f docker-compose.yc.yml ps
+          REMOTE

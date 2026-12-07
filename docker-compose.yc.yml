@@ -1,6 +1,7 @@
 services:
   rabbitmq:
     image: rabbitmq:4-management
+    command: ["/bin/sh", "-c", "rabbitmq-plugins enable --offline rabbitmq_prometheus && exec rabbitmq-server"]
     restart: unless-stopped
     environment:
       RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:?Set RABBITMQ_USER in production.env}
@@ -29,11 +30,13 @@ services:
       retries: 20
 
   api:
+    image: ${IMAGE_REGISTRY:-ghcr.io/lavashsh}/cadence-api:${IMAGE_TAG:-latest}
     build:
       context: .
       dockerfile: src/Cadence.Api/Dockerfile
     restart: unless-stopped
     environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4317
       ASPNETCORE_ENVIRONMENT: Production
       ConnectionStrings__Default: "Host=postgres;Port=5432;Database=${POSTGRES_DB};Username=${POSTGRES_USER};Password=${POSTGRES_PASSWORD}"
       Jwt__Key: ${JWT_KEY:?Set a random JWT_KEY of at least 32 bytes in production.env}
@@ -50,11 +53,13 @@ services:
         condition: service_healthy
 
   worker:
+    image: ${IMAGE_REGISTRY:-ghcr.io/lavashsh}/cadence-worker:${IMAGE_TAG:-latest}
     build:
       context: .
       dockerfile: src/Cadence.Worker/Dockerfile
     restart: unless-stopped
     environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4317
       ASPNETCORE_ENVIRONMENT: Production
       ConnectionStrings__Default: "Host=postgres;Port=5432;Database=${POSTGRES_DB};Username=${POSTGRES_USER};Password=${POSTGRES_PASSWORD}"
       RabbitMq__Host: amqp://rabbitmq:5672
@@ -67,11 +72,13 @@ services:
         condition: service_healthy
 
   notifications:
+    image: ${IMAGE_REGISTRY:-ghcr.io/lavashsh}/cadence-notifications:${IMAGE_TAG:-latest}
     build:
       context: .
       dockerfile: src/Cadence.Notifications/Dockerfile
     restart: unless-stopped
     environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4317
       ASPNETCORE_ENVIRONMENT: Production
       ConnectionStrings__Default: "Host=postgres;Port=5432;Database=${POSTGRES_DB};Username=${POSTGRES_USER};Password=${POSTGRES_PASSWORD}"
       Jwt__Key: ${JWT_KEY:?Set a random JWT_KEY of at least 32 bytes in production.env}
@@ -96,8 +103,17 @@ services:
       - api
       - worker
       - notifications
+    ports:
+      - "127.0.0.1:9090:9090"
+
+  jaeger:
+    image: jaegertracing/jaeger:2.22.0
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:16686:16686"
 
   frontend:
+    image: ${IMAGE_REGISTRY:-ghcr.io/lavashsh}/cadence-frontend:${IMAGE_TAG:-latest}
     build:
       context: ./frontend
       args:

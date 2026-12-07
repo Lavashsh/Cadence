@@ -17,7 +17,9 @@ public sealed class TaskChangedConsumer(WorkerDbContext db, ILogger<TaskChangedC
         using var logScope = logger.BeginScope(new Dictionary<string, object?>
         {
             ["CorrelationId"] = message.CorrelationId,
-            ["EventId"] = message.EventId
+            ["EventId"] = message.EventId,
+            ["TraceId"] = Activity.Current?.TraceId.ToString() ?? string.Empty,
+            ["SpanId"] = Activity.Current?.SpanId.ToString() ?? string.Empty
         });
         var now = DateTimeOffset.UtcNow;
         var leaseExpiresAt = now.AddSeconds(30);

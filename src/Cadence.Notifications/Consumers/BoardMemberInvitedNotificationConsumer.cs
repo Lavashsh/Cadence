@@ -2,9 +2,11 @@ using Cadence.Contracts.Events;
 using Cadence.Notifications.Hubs;
 using Cadence.Notifications.Persistence;
 using Cadence.Notifications.Metrics;
+using Cadence.Notifications.Diagnostics;
 using MassTransit;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
+using System.Diagnostics;
 
 namespace Cadence.Notifications.Consumers;
 
@@ -19,7 +21,9 @@ public sealed class BoardMemberInvitedNotificationConsumer(
         using var logScope = logger.BeginScope(new Dictionary<string, object?>
         {
             ["CorrelationId"] = message.CorrelationId,
-            ["EventId"] = message.EventId
+            ["EventId"] = message.EventId,
+            ["TraceId"] = Activity.Current?.TraceId.ToString() ?? string.Empty,
+            ["SpanId"] = Activity.Current?.SpanId.ToString() ?? string.Empty
         });
         var title = "Приглашение в команду";
         var body = $"Вас пригласили на доску «{message.BoardName}».";
@@ -33,7 +37,8 @@ public sealed class BoardMemberInvitedNotificationConsumer(
         var notification = await db.Notifications.AsNoTracking().SingleAsync(
             item => item.EventId == message.EventId, context.CancellationToken);
 
-        await hub.Clients.Group($"user:{message.RecipientUserId:D}").SendAsync("NotificationReceived", ToDto(notification), context.CancellationToken);
+        using (NotificationActivities.Source.StartActivity("signalr.board-invitation.send"))
+            await hub.Clients.Group($"user:{message.RecipientUserId:D}").SendAsync("NotificationReceived", ToDto(notification), context.CancellationToken);
         logger.LogInformation("Delivered board invitation {NotificationId} to user {UserId}", notification.Id, message.RecipientUserId);
     }
 

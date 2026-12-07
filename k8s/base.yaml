@@ -7,6 +7,7 @@ data:
   Jwt__Issuer: Cadence
   Jwt__Audience: Cadence.Client
   RabbitMq__Host: amqp://rabbitmq:5672
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4317
   POSTGRES_DB: cadence
 ---
 apiVersion: v1
@@ -30,6 +31,10 @@ data:
         metrics_path: /metrics
         static_configs:
           - targets: [notifications:80]
+      - job_name: rabbitmq
+        metrics_path: /metrics
+        static_configs:
+          - targets: [rabbitmq:15692]
 ---
 apiVersion: v1
 kind: Service
@@ -109,6 +114,9 @@ spec:
     - name: management
       port: 15672
       targetPort: 15672
+    - name: prometheus
+      port: 15692
+      targetPort: 15692
 ---
 apiVersion: apps/v1
 kind: StatefulSet
@@ -128,9 +136,11 @@ spec:
       containers:
         - name: rabbitmq
           image: rabbitmq:4-management
+          command: ["/bin/sh", "-c", "rabbitmq-plugins enable --offline rabbitmq_prometheus && exec rabbitmq-server"]
           ports:
             - containerPort: 5672
             - containerPort: 15672
+            - containerPort: 15692
           env:
             - name: RABBITMQ_DEFAULT_USER
               valueFrom:
@@ -158,6 +168,50 @@ spec:
         resources:
           requests:
             storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jaeger
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: jaeger
+  template:
+    metadata:
+      labels:
+        app: jaeger
+    spec:
+      containers:
+        - name: jaeger
+          image: jaegertracing/jaeger:2.22.0
+          ports:
+            - containerPort: 4317
+              name: otlp-grpc
+            - containerPort: 16686
+              name: ui
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: jaeger
+spec:
+  selector:
+    app: jaeger
+  ports:
+    - name: otlp-grpc
+      port: 4317
+      targetPort: 4317
+    - name: ui
+      port: 16686
+      targetPort: 16686
 ---
 apiVersion: apps/v1
 kind: Deployment

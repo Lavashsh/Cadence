@@ -2,9 +2,11 @@ using Cadence.Contracts.Events;
 using Cadence.Notifications.Hubs;
 using Cadence.Notifications.Persistence;
 using Cadence.Notifications.Metrics;
+using Cadence.Notifications.Diagnostics;
 using MassTransit;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
+using System.Diagnostics;
 
 namespace Cadence.Notifications.Consumers;
 
@@ -19,7 +21,9 @@ public sealed class TaskChangedNotificationConsumer(
         using var logScope = logger.BeginScope(new Dictionary<string, object?>
         {
             ["CorrelationId"] = message.CorrelationId,
-            ["EventId"] = message.EventId
+            ["EventId"] = message.EventId,
+            ["TraceId"] = Activity.Current?.TraceId.ToString() ?? string.Empty,
+            ["SpanId"] = Activity.Current?.SpanId.ToString() ?? string.Empty
         });
         if (message.AssigneeId is not Guid recipient || recipient == message.ActorId
             || message.Action is not ("Created" or "Updated")) return;
@@ -38,7 +42,8 @@ public sealed class TaskChangedNotificationConsumer(
         var notification = await db.Notifications.AsNoTracking().SingleAsync(
             item => item.EventId == message.EventId, context.CancellationToken);
 
-        await hub.Clients.Group($"user:{recipient:D}").SendAsync("NotificationReceived", ToDto(notification), context.CancellationToken);
+        using (NotificationActivities.Source.StartActivity("signalr.notification.send"))
+            await hub.Clients.Group($"user:{recipient:D}").SendAsync("NotificationReceived", ToDto(notification), context.CancellationToken);
         logger.LogInformation("Delivered notification {NotificationId} to user {UserId}", notification.Id, recipient);
     }
 
